@@ -1,0 +1,14 @@
+{
+  "name": "agy-account-usage",
+  "displayName": "AGY Usage & IDs",
+  "version": "1.0.0",
+  "description": "ToS-safe Antigravity quota dashboard, multi-account reset-time tracker (no OAuth tokens stored), and official Google OAuth account switcher using unmodified agy CLI commands.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/char8294/agy-account-usage",
+  "homepage": "https://github.com/char8294/agy-account-usage",
+  "suggestedPrompts": [
+    "เปิดแดชบอร์ดเช็ก Usage และเวลารีเซ็ตของ agy",
+    "เช็กโควตาที่เหลือและเวลารีเซ็ตของบัญชีปัจจุบัน",
+    "เปิดหน้าสลับบัญชี agy ผ่าน Official Google OAuth"
+  ]
+}

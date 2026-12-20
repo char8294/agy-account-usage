@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="32" y1="32" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4ADE80"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <!-- Square icon with ~11% outer margin and transparent background -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#bgGrad)"/>
+  <!-- Gauge arc -->
+  <circle cx="64" cy="64" r="30" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="8"/>
+  <path d="M64 34 A30 30 0 1 1 36.2 75.2" stroke="url(#ringGrad)" stroke-width="8" stroke-linecap="round"/>
+  <!-- Shield check center -->
+  <path d="M64 47 L77 52.2 V63.5 C77 71.8 71.4 78.6 64 81.5 C56.6 78.6 51 71.8 51 63.5 V52.2 L64 47 Z" fill="#FFFFFF" fill-opacity="0.18" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M58.5 64.2 L62.3 68 L70.2 59.8" stroke="#FFFFFF" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
