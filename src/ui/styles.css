@@ -189,21 +189,6 @@ body {
   background: var(--text-main);
 }
 
-.btn-switch {
-  border: 1px solid var(--border-subtle);
-  background: transparent;
-  color: var(--text-accent);
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.btn-switch:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-main);
-}
-
 .btn-danger {
   color: var(--text-red);
   border-color: transparent;
@@ -290,6 +275,10 @@ body {
 
 .notice-err {
   border-color: rgba(239, 68, 68, 0.35);
+}
+
+.notice-warn {
+  border-color: rgba(217, 145, 0, 0.4);
 }
 
 .notice-ok {

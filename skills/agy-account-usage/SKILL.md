@@ -4,8 +4,9 @@ description: >-
   Open the ToS-safe AGY Usage & Accounts interactive dashboard to view live
   Antigravity model quota percentages and reset countdowns, compare saved
   non-sensitive multi-account reset snapshots, or switch accounts via official
-  Google OAuth (`agy logout` + `agy login`). Use when the user asks to check
-  Antigravity usage/quota, see reset times across accounts, or switch AGY IDs.
+  Google OAuth (`agy logout` -> Antigravity native Sign-In). Use when the user
+  asks to check Antigravity usage/quota, see reset times across accounts, or
+  switch AGY IDs.
 ---
 
 # AGY Usage & Accounts (ToS-Safe)

@@ -38,6 +38,7 @@ interface SwitchJob {
   status:
     | 'idle'
     | 'logging_out'
+    | 'awaiting_app_signin'
     | 'waiting_browser'
     | 'refreshing'
     | 'completed'
@@ -50,6 +51,7 @@ interface SwitchJob {
   previousEmail: string | null;
   targetEmail: string | null;
   newEmail: string | null;
+  sameAccountWarning?: boolean;
   message: string;
 }
 
@@ -246,6 +248,7 @@ function isSwitchActive(job?: SwitchJob | null): boolean {
   if (!job) return false;
   return (
     job.status === 'logging_out' ||
+    job.status === 'awaiting_app_signin' ||
     job.status === 'waiting_browser' ||
     job.status === 'refreshing'
   );
@@ -323,7 +326,7 @@ async function handleRefresh(silent = false) {
   try {
     const res = await app.callServerTool({
       name: 'refresh_active_usage',
-      arguments: {},
+      arguments: silent ? { allowCached: true } : {},
     });
     if (res?.structuredContent) {
       state = res.structuredContent as unknown as DashboardPayload;
@@ -454,24 +457,33 @@ function renderSwitchNotice(): string {
   if (!isSwitchActive(job) && job.id === dismissedJobId) return '';
 
   const active = isSwitchActive(job);
+  const sameWarn = job.status === 'completed' && Boolean(job.sameAccountWarning);
   const cls =
     job.status === 'completed'
-      ? 'notice notice-ok'
+      ? sameWarn
+        ? 'notice notice-warn'
+        : 'notice notice-ok'
       : job.status === 'failed'
         ? 'notice notice-err'
-        : 'notice';
+        : job.status === 'cancelled'
+          ? 'notice notice-warn'
+          : 'notice';
 
-  const targetSuffix = job.targetEmail ? ` → ${job.targetEmail}` : '';
   const msg =
-    job.status === 'waiting_browser'
-      ? `Waiting for Google Sign-In${targetSuffix}`
+    job.status === 'awaiting_app_signin' || job.status === 'waiting_browser'
+      ? 'Signed out'
       : job.status === 'logging_out'
-        ? `Signing out${targetSuffix}...`
+        ? 'Signing out...'
         : job.status === 'refreshing'
-          ? 'Signed in · refreshing usage...'
+          ? 'Checking account & usage...'
           : job.status === 'completed'
-            ? `Switched to ${job.newEmail || 'new account'}`
+            ? sameWarn
+              ? job.message || `Still signed in as ${job.newEmail || 'previous account'}`
+              : `Signed in as ${job.newEmail || 'new account'}`
             : job.message || job.status;
+
+  const isAwaitingApp =
+    job.status === 'awaiting_app_signin' || job.status === 'waiting_browser';
 
   return `
     <div class="${cls}">
@@ -480,25 +492,15 @@ function renderSwitchNotice(): string {
         ${!active ? `<button class="btn btn-ghost btn-xs" data-action="dismiss-job">✕</button>` : ''}
       </div>
       ${
-        active && job.targetEmail
-          ? `<p class="notice-sub">เลือกบัญชี <strong>${escapeHtml(job.targetEmail)}</strong> บนหน้า Google ในเบราว์เซอร์</p>`
-          : ''
-      }
-      ${
-        job.status === 'completed'
-          ? `<p class="notice-sub">หากแอปด้านนอกยังแสดงบัญชีเดิม ให้สลับที่ Settings &gt; Account หรือรีสตาร์ทแอป</p>`
+        isAwaitingApp
+          ? `<p class="notice-sub">คลิกไปหน้า/เมนูอื่นใน Antigravity เพื่อให้เด้งหน้า <strong>Sign in</strong> (หรือดับเบิลคลิก <code>switch-agy.cmd</code> เพื่อเปิด Chrome ทันที)</p>`
           : ''
       }
       ${
         active
           ? `<div class="notice-actions">
-              ${
-                job.authUrl && canOpenLinks
-                  ? `<button class="btn btn-primary btn-xs" data-action="open-auth-url" data-url="${escapeHtml(job.authUrl)}">Open sign-in</button>`
-                  : ''
-              }
               <button class="btn btn-xs" data-action="refresh" ${isRefreshing ? 'disabled' : ''}>Check now</button>
-              <button class="btn btn-danger btn-xs" data-action="cancel-switch" ${isMutating ? 'disabled' : ''}>Cancel</button>
+              <button class="btn btn-ghost btn-xs" data-action="cancel-switch" ${isMutating ? 'disabled' : ''}>Dismiss</button>
             </div>`
           : ''
       }
@@ -512,14 +514,20 @@ function renderSwitchConfirm(): string {
   return `
     <div class="notice">
       <p class="notice-text">${
-        signedIn
-          ? 'Sign out and open official Google Sign-In?'
-          : 'Open official Google Sign-In in browser?'
+        signedIn ? 'Sign out current Antigravity session?' : 'Currently signed out'
       }</p>
-      <p class="notice-sub">ใช้คำสั่งทางการ ${signedIn ? 'agy logout + ' : ''}agy login · ไม่เก็บ Token</p>
+      <p class="notice-sub">${
+        signedIn
+          ? 'รันคำสั่งทางการ agy logout จากนั้นคลิกเมนูอื่นใน Antigravity เพื่อเปิดหน้า Sign in (หรือใช้ switch-agy.cmd เพื่อเปิด Chrome ทันที)'
+          : 'คลิกเมนูอื่นเพื่อเปิดหน้า Sign in ของ Antigravity หรือดับเบิลคลิก switch-agy.cmd'
+      }</p>
       <div class="notice-actions">
-        <button class="btn btn-primary btn-xs" data-action="confirm-switch" data-mode="${signedIn ? 'switch' : 'login_only'}" ${isMutating ? 'disabled' : ''}>Continue</button>
-        <button class="btn btn-ghost btn-xs" data-action="close-switch-confirm">Cancel</button>
+        ${
+          signedIn
+            ? `<button class="btn btn-primary btn-xs" data-action="confirm-switch" data-mode="switch" ${isMutating ? 'disabled' : ''}>Sign out</button>`
+            : ''
+        }
+        <button class="btn btn-ghost btn-xs" data-action="close-switch-confirm">${signedIn ? 'Cancel' : 'Close'}</button>
       </div>
     </div>
   `;
@@ -628,12 +636,7 @@ function renderAccounts(nowMs: number): string {
         : isDeleting
           ? `<button class="btn btn-danger btn-xs" data-action="confirm-delete" data-email="${escapeHtml(acc.email)}" ${isMutating ? 'disabled' : ''}>Delete</button>
              <button class="btn btn-ghost btn-xs" data-action="cancel-delete">Cancel</button>`
-          : `${
-              !acc.isActive
-                ? `<button class="btn btn-switch" data-action="quick-switch" data-email="${escapeHtml(acc.email)}" ${switchBusy || isMutating ? 'disabled' : ''} title="สลับไปบัญชี ${escapeHtml(acc.email)} ผ่าน Google Sign-In">Switch ↗</button>`
-                : ''
-            }
-             <span class="section-meta" data-age-iso="${escapeHtml(acc.checkedAt)}">${escapeHtml(formatShortAge(acc.checkedAt, nowMs))}</span>
+          : `<span class="section-meta" data-age-iso="${escapeHtml(acc.checkedAt)}">${escapeHtml(formatShortAge(acc.checkedAt, nowMs))}</span>
              <button class="btn btn-ghost btn-xs" data-action="start-edit-label" data-email="${escapeHtml(acc.email)}" title="Edit label">✎</button>
              ${
                !acc.isActive
@@ -699,9 +702,11 @@ function render() {
               <polyline points="21 3 21 9 15 9"/>
             </svg>
           </button>
-          <button class="btn" data-action="open-switch-confirm" ${switchBusy || isMutating ? 'disabled' : ''}>
-            ${active?.signedIn ? '+ Switch' : 'Sign in'}
-          </button>
+          ${
+            active?.signedIn
+              ? `<button class="btn" data-action="open-switch-confirm" ${switchBusy || isMutating ? 'disabled' : ''}>Sign out</button>`
+              : ''
+          }
         </div>
       </header>
 
@@ -741,12 +746,6 @@ rootEl.addEventListener('click', (event) => {
       syncLiveUsagePolling();
       render();
       break;
-    case 'quick-switch': {
-      const email = target.dataset.email;
-      const mode = state?.active.signedIn ? 'switch' : 'login_only';
-      void handleStartSwitch(mode, email);
-      break;
-    }
     case 'open-switch-confirm':
       showSwitchConfirm = !showSwitchConfirm;
       render();
@@ -763,11 +762,6 @@ rootEl.addEventListener('click', (event) => {
     case 'cancel-switch':
       void handleCancelSwitch();
       break;
-    case 'open-auth-url': {
-      const url = target.dataset.url;
-      if (url && canOpenLinks) void app.openLink({ url });
-      break;
-    }
     case 'dismiss-job':
       if (state?.switchJob) dismissedJobId = state.switchJob.id;
       render();

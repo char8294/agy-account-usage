@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
@@ -20,7 +20,13 @@ const __dirname = path.dirname(__filename);
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 const APP_URI = 'ui://agy-account-usage/dashboard.html';
-const SWITCH_TIMEOUT_MS = 3 * 60 * 1000;
+const CACHE_FRESH_MS = 15_000;
+const SWITCH_STALE_MS = 10 * 60 * 1000;
+
+// Guard against recursive MCP startup: `agy usage --json` boots an embedded language server
+// that loads installed plugins (including this server). When spawned inside our own `agy` call,
+// skip background warm-up and state mutations so we never recurse or leave child processes behind.
+const IS_NESTED_SUBPROCESS = process.env.AGY_USAGE_PLUGIN_NESTED === '1';
 
 function parseDataDirArg(argv) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -40,6 +46,7 @@ function parseDataDirArg(argv) {
 
 const DATA_DIR = parseDataDirArg(process.argv.slice(2));
 const SNAPSHOTS_FILE = path.join(DATA_DIR, 'accounts.json');
+const SWITCH_STATE_FILE = path.join(DATA_DIR, 'switch-state.json');
 
 function resolveAgyBin() {
   if (process.env.AGY_BIN && fsSync.existsSync(process.env.AGY_BIN)) {
@@ -57,12 +64,21 @@ function resolveAgyBin() {
 
 const AGY_BIN = resolveAgyBin();
 
+function spawnArgsForAgy(args) {
+  if (AGY_BIN.endsWith('.mjs') || AGY_BIN.endsWith('.js')) {
+    return { command: process.execPath, args: [AGY_BIN, ...args] };
+  }
+  return { command: AGY_BIN, args };
+}
+
 async function runAgy(args, timeoutMs = 20000) {
+  const spec = spawnArgsForAgy(args);
   try {
-    const { stdout, stderr } = await execFileAsync(AGY_BIN, args, {
+    const { stdout, stderr } = await execFileAsync(spec.command, spec.args, {
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
+      env: { ...process.env, AGY_USAGE_PLUGIN_NESTED: '1' },
     });
     return { ok: true, code: 0, stdout: String(stdout || ''), stderr: String(stderr || '') };
   } catch (err) {
@@ -123,6 +139,12 @@ function parseLoginStatus(rawOutput, exitOk) {
   };
 }
 
+async function fetchLoginStatusOnly() {
+  const statusRes = await runAgy(['login', '--status'], 12000);
+  const statusCombined = [statusRes.stdout, statusRes.stderr].filter(Boolean).join('\n');
+  return parseLoginStatus(statusCombined, statusRes.ok);
+}
+
 function extractJsonObject(text) {
   const trimmed = (text || '').trim();
   if (!trimmed) return null;
@@ -167,16 +189,14 @@ function normalizeGroups(rawGroups) {
   }));
 }
 
-async function fetchActiveStatusAndUsage() {
-  // Run version, login status, and usage in parallel to cut CLI wall time in half.
-  const [version, statusRes, usageRes] = await Promise.all([
-    getAgyVersion(),
-    runAgy(['login', '--status'], 12000),
-    runAgy(['usage', '--json'], 25000),
-  ]);
+function redactSensitiveText(text) {
+  return String(text || '')
+    .replace(/(ya29\.|1\/\/|AIza|eyJ)[A-Za-z0-9._-]+/g, '[REDACTED]')
+    .replace(/([?&](?:code|state|token|access_token|refresh_token|id_token)=)[^&\s"'<>]+/gi, '$1[REDACTED]');
+}
 
-  const statusCombined = [statusRes.stdout, statusRes.stderr].filter(Boolean).join('\n');
-  const login = parseLoginStatus(statusCombined, statusRes.ok);
+async function fetchActiveStatusAndUsage() {
+  const [version, login] = await Promise.all([getAgyVersion(), fetchLoginStatusOnly()]);
   const checkedAt = new Date().toISOString();
 
   if (!login.signedIn) {
@@ -195,6 +215,7 @@ async function fetchActiveStatusAndUsage() {
     };
   }
 
+  const usageRes = await runAgy(['usage', '--json'], 25000);
   const parsed = extractJsonObject(usageRes.stdout);
 
   if (!usageRes.ok && !parsed) {
@@ -206,7 +227,9 @@ async function fetchActiveStatusAndUsage() {
       authMethod: login.authMethod,
       statusText: login.rawText,
       usageOk: false,
-      usageError: (usageRes.stderr || usageRes.stdout || 'Failed to read agy usage').trim(),
+      usageError: redactSensitiveText(
+        (usageRes.stderr || usageRes.stdout || 'Failed to read agy usage').trim(),
+      ),
       usageDescription: null,
       rawSummary: null,
       groups: [],
@@ -229,7 +252,9 @@ async function fetchActiveStatusAndUsage() {
     usageOk: statusOk,
     usageError: statusOk
       ? null
-      : String(parsed?.error || parsed?.response || usageRes.stderr || 'Usage unavailable').trim(),
+      : redactSensitiveText(
+          String(parsed?.error || parsed?.response || usageRes.stderr || 'Usage unavailable').trim(),
+        ),
     usageDescription,
     rawSummary,
     groups,
@@ -251,11 +276,15 @@ async function readStore() {
   return { version: 1, accounts: {} };
 }
 
-async function writeStore(store) {
+async function writeJsonAtomic(filePath, data) {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmpPath = `${SNAPSHOTS_FILE}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmpPath, JSON.stringify(store, null, 2), 'utf8');
-  await fs.rename(tmpPath, SNAPSHOTS_FILE);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  await fs.rename(tmpPath, filePath);
+}
+
+async function writeStore(store) {
+  await writeJsonAtomic(SNAPSHOTS_FILE, store);
 }
 
 async function saveActiveSnapshot(activeInfo) {
@@ -295,24 +324,55 @@ function sortAccounts(accountsMap, activeEmail) {
 
 let lastActiveState = null;
 let lastRefreshedAtMs = 0;
-let inFlightRefresh = null;
-const CACHE_FRESH_MS = 15_000;
+let refreshEpoch = 0;
+let inFlightRefresh = null; // { epoch: number, promise: Promise<{ active, store }> }
+
+function bumpRefreshEpoch({ clearActive = false, signedOutStatus = null } = {}) {
+  refreshEpoch += 1;
+  if (clearActive) {
+    lastActiveState = {
+      agyVersion: cachedAgyVersion,
+      checkedAt: new Date().toISOString(),
+      signedIn: false,
+      email: null,
+      authMethod: null,
+      statusText: signedOutStatus || 'Signed out',
+      usageOk: false,
+      usageError: null,
+      usageDescription: null,
+      rawSummary: null,
+      groups: [],
+    };
+    lastRefreshedAtMs = 0;
+  }
+}
 
 function runDeduplicatedRefresh() {
-  if (!inFlightRefresh) {
-    inFlightRefresh = (async () => {
-      try {
-        const active = await fetchActiveStatusAndUsage();
-        lastActiveState = active;
-        lastRefreshedAtMs = Date.now();
-        const store = await saveActiveSnapshot(active);
-        return { active, store };
-      } finally {
+  if (inFlightRefresh && inFlightRefresh.epoch === refreshEpoch) {
+    return inFlightRefresh.promise;
+  }
+
+  const epoch = refreshEpoch;
+  const promise = (async () => {
+    try {
+      const active = await fetchActiveStatusAndUsage();
+      if (epoch !== refreshEpoch) {
+        const store = await readStore();
+        return { active: lastActiveState || active, store };
+      }
+      lastActiveState = active;
+      lastRefreshedAtMs = Date.now();
+      const store = await saveActiveSnapshot(active);
+      return { active, store };
+    } finally {
+      if (inFlightRefresh && inFlightRefresh.promise === promise) {
         inFlightRefresh = null;
       }
-    })();
-  }
-  return inFlightRefresh;
+    }
+  })();
+
+  inFlightRefresh = { epoch, promise };
+  return promise;
 }
 
 function buildFallbackActiveFromStore(store) {
@@ -348,73 +408,209 @@ function buildFallbackActiveFromStore(store) {
   };
 }
 
-let activeSwitchProcess = null;
-let activeSwitchTimer = null;
 let switchJob = {
   id: 0,
-  status: 'idle', // idle | logging_out | waiting_browser | refreshing | completed | failed | cancelled
+  status: 'idle', // idle | logging_out | awaiting_app_signin | refreshing | completed | failed | cancelled
   mode: null,
   startedAt: null,
   updatedAt: null,
-  authUrl: null,
   previousEmail: null,
   targetEmail: null,
   newEmail: null,
+  sameAccountWarning: false,
   message: '',
 };
 
-function clearSwitchHandles() {
-  if (activeSwitchTimer) {
-    clearTimeout(activeSwitchTimer);
-    activeSwitchTimer = null;
-  }
-  activeSwitchProcess = null;
+function isSwitchBusyStatus(status) {
+  return (
+    status === 'logging_out' ||
+    status === 'awaiting_app_signin' ||
+    status === 'refreshing'
+  );
 }
 
-function cancelPendingSwitch(reason = 'ยกเลิกการสลับบัญชีแล้ว') {
-  const proc = activeSwitchProcess;
-  clearSwitchHandles();
-  if (proc && !proc.killed) {
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
+function getPublicSwitchJob() {
+  return {
+    id: switchJob.id,
+    status: switchJob.status,
+    mode: switchJob.mode,
+    startedAt: switchJob.startedAt,
+    updatedAt: switchJob.updatedAt,
+    authUrl: null,
+    previousEmail: switchJob.previousEmail,
+    targetEmail: switchJob.targetEmail,
+    newEmail: switchJob.newEmail,
+    sameAccountWarning: Boolean(switchJob.sameAccountWarning),
+    message: switchJob.message,
+  };
+}
+
+async function persistSwitchState() {
+  if (IS_NESTED_SUBPROCESS) return;
+  try {
+    await writeJsonAtomic(SWITCH_STATE_FILE, {
+      id: switchJob.id,
+      status: switchJob.status,
+      mode: switchJob.mode,
+      startedAt: switchJob.startedAt,
+      updatedAt: switchJob.updatedAt,
+      previousEmail: switchJob.previousEmail,
+      targetEmail: switchJob.targetEmail,
+      newEmail: switchJob.newEmail,
+      sameAccountWarning: Boolean(switchJob.sameAccountWarning),
+      message: switchJob.message,
+    });
+  } catch {
+    // Best-effort state persistence
   }
-  if (
-    switchJob.status === 'logging_out' ||
-    switchJob.status === 'waiting_browser' ||
-    switchJob.status === 'refreshing'
-  ) {
+}
+
+async function cleanupLegacyLoginLogs() {
+  if (IS_NESTED_SUBPROCESS) return;
+  try {
+    const entries = await fs.readdir(DATA_DIR);
+    await Promise.all(
+      entries
+        .filter((name) => /^switch-login-\d+\.log$/.test(name))
+        .map((name) => fs.unlink(path.join(DATA_DIR, name)).catch(() => {})),
+    );
+  } catch {
+    // Data dir may not exist yet
+  }
+}
+
+async function reconcileSwitchState() {
+  if (switchJob.status !== 'awaiting_app_signin' && switchJob.status !== 'logging_out') {
+    return;
+  }
+
+  const startedMs = Date.parse(switchJob.startedAt || '');
+  if (Number.isFinite(startedMs) && Date.now() - startedMs > SWITCH_STALE_MS) {
     switchJob = {
       ...switchJob,
-      status: 'cancelled',
+      status: 'idle',
       updatedAt: new Date().toISOString(),
-      message: reason,
+      sameAccountWarning: false,
+      message: '',
     };
+    await persistSwitchState();
+    return;
+  }
+
+  const login = await fetchLoginStatusOnly();
+  if (!login.signedIn || !login.email) {
+    bumpRefreshEpoch({ clearActive: true, signedOutStatus: login.rawText });
+    return;
+  }
+
+  // User signed in via Antigravity App's native Sign-In screen (or external terminal `agy login`).
+  const jobId = switchJob.id;
+  const previousEmail = switchJob.previousEmail;
+  const targetEmail = switchJob.targetEmail;
+
+  switchJob = {
+    ...switchJob,
+    status: 'refreshing',
+    updatedAt: new Date().toISOString(),
+    message: 'กำลังดึงข้อมูล Usage ของบัญชีใหม่...',
+  };
+  await persistSwitchState();
+
+  bumpRefreshEpoch();
+  try {
+    const { active } = await runDeduplicatedRefresh();
+    if (switchJob.id !== jobId) return;
+
+    const resolvedEmail = active.email || login.email;
+    const sameAccount =
+      previousEmail && resolvedEmail.toLowerCase() === previousEmail.toLowerCase();
+
+    switchJob = {
+      ...switchJob,
+      status: 'completed',
+      updatedAt: new Date().toISOString(),
+      newEmail: resolvedEmail,
+      sameAccountWarning: Boolean(sameAccount),
+      message: sameAccount
+        ? `ยังเป็นบัญชีเดิม (${resolvedEmail}) — หากต้องการเปลี่ยนเป็น ${targetEmail || 'บัญชีอื่น'} ให้กด Switch อีกครั้ง`
+        : `สลับบัญชีเรียบร้อยแล้ว: ${resolvedEmail}`,
+    };
+    await persistSwitchState();
+  } catch (err) {
+    if (switchJob.id !== jobId) return;
+    switchJob = {
+      ...switchJob,
+      status: 'failed',
+      updatedAt: new Date().toISOString(),
+      sameAccountWarning: false,
+      message: `ดึงข้อมูล Usage หลังล็อกอินไม่สำเร็จ: ${err.message}`,
+    };
+    await persistSwitchState();
   }
 }
 
-process.on('exit', () => {
-  if (activeSwitchProcess && !activeSwitchProcess.killed) {
-    try {
-      activeSwitchProcess.kill();
-    } catch {
-      // ignore
+async function restoreSwitchStateOnStartup() {
+  if (IS_NESTED_SUBPROCESS) return;
+  await cleanupLegacyLoginLogs();
+
+  try {
+    const raw = await fs.readFile(SWITCH_STATE_FILE, 'utf8');
+    const saved = JSON.parse(raw);
+    if (!saved || typeof saved !== 'object') return;
+
+    const savedStatus =
+      saved.status === 'waiting_browser' ? 'awaiting_app_signin' : String(saved.status || 'idle');
+
+    switchJob = {
+      id: typeof saved.id === 'number' ? saved.id : 0,
+      status: savedStatus,
+      mode: saved.mode || null,
+      startedAt: saved.startedAt || null,
+      updatedAt: saved.updatedAt || null,
+      previousEmail: saved.previousEmail || null,
+      targetEmail: saved.targetEmail || null,
+      newEmail: saved.newEmail || null,
+      sameAccountWarning: Boolean(saved.sameAccountWarning),
+      message: typeof saved.message === 'string' ? saved.message : '',
+    };
+
+    if (
+      switchJob.status === 'awaiting_app_signin' ||
+      switchJob.status === 'logging_out' ||
+      switchJob.status === 'refreshing'
+    ) {
+      await reconcileSwitchState();
+    } else if (
+      switchJob.status === 'completed' ||
+      switchJob.status === 'failed' ||
+      switchJob.status === 'cancelled'
+    ) {
+      const updatedMs = Date.parse(switchJob.updatedAt || switchJob.startedAt || '');
+      if (!Number.isFinite(updatedMs) || Date.now() - updatedMs > 2 * 60 * 1000) {
+        switchJob = {
+          ...switchJob,
+          status: 'idle',
+          sameAccountWarning: false,
+          message: '',
+        };
+        await persistSwitchState();
+      }
     }
+  } catch {
+    // Missing or unreadable switch state starts clean
   }
-});
-
-function extractFirstUrl(text) {
-  const match = String(text || '').match(/https:\/\/[^\s"'<>]+/i);
-  if (!match) return null;
-  return match[0].replace(/[.,;)\]]+$/, '');
 }
 
-async function buildDashboardPayload({ refresh = true, instant = false } = {}) {
+async function buildDashboardPayload({
+  refresh = true,
+  instant = false,
+  allowCached = false,
+} = {}) {
   let active = lastActiveState;
   let store;
   let needsBackgroundRefresh = false;
+
+  const busySwitching = isSwitchBusyStatus(switchJob.status);
 
   if (instant && !refresh) {
     store = await readStore();
@@ -422,11 +618,17 @@ async function buildDashboardPayload({ refresh = true, instant = false } = {}) {
     if (!active) {
       active = buildFallbackActiveFromStore(store);
     }
-    if (isStale) {
+    if (isStale && !busySwitching) {
       needsBackgroundRefresh = true;
-      // Kick off pre-warm in background so UI's follow-up refresh attaches to the same promise.
       void runDeduplicatedRefresh().catch(() => {});
     }
+  } else if (busySwitching && switchJob.status !== 'refreshing') {
+    store = await readStore();
+    if (!active) {
+      active = buildFallbackActiveFromStore(store);
+    }
+  } else if (allowCached && active && Date.now() - lastRefreshedAtMs < CACHE_FRESH_MS) {
+    store = await readStore();
   } else if (refresh || !active) {
     const res = await runDeduplicatedRefresh();
     active = res.active;
@@ -458,7 +660,7 @@ async function buildDashboardPayload({ refresh = true, instant = false } = {}) {
       groups: active.groups,
     },
     accounts,
-    switchJob: { ...switchJob },
+    switchJob: getPublicSwitchJob(),
   };
 }
 
@@ -490,156 +692,68 @@ function formatTextSummary(payload) {
   return lines.join('\n');
 }
 
+// Why logout-only handoff (no spawned `agy login` subprocess):
+// Antigravity's language server intentionally terminates every plugin MCP server's process tree
+// ~5 seconds after `agy logout` clears the keyring. Any `agy login` HTTP callback listener spawned
+// inside the MCP server tree gets killed before the user finishes choosing an account in Chrome,
+// stranding Chrome on an unreachable `http://localhost:<port>/auth/callback` page.
+// Instead, running `agy logout` cleanly transitions Antigravity Desktop App directly to its own
+// built-in Sign-In screen, whose OAuth callback listener never dies and updates both App + CLI.
 async function startOfficialSwitchFlow(mode = 'switch', targetEmail = null) {
-  if (
-    switchJob.status === 'logging_out' ||
-    switchJob.status === 'waiting_browser' ||
-    switchJob.status === 'refreshing'
-  ) {
-    return await buildDashboardPayload({ refresh: false });
-  }
+  await reconcileSwitchState();
 
   const jobId = switchJob.id + 1;
   const now = new Date().toISOString();
-  const previousEmail = lastActiveState?.signedIn ? lastActiveState.email : null;
   const cleanTarget = targetEmail ? String(targetEmail).trim() : null;
+
+  const liveBefore = await fetchLoginStatusOnly();
+  const previousEmail = liveBefore.signedIn ? liveBefore.email : null;
+  const shouldLogout = liveBefore.signedIn && mode !== 'login_only';
 
   switchJob = {
     id: jobId,
-    status: mode === 'switch' ? 'logging_out' : 'waiting_browser',
-    mode,
+    status: shouldLogout ? 'logging_out' : 'awaiting_app_signin',
+    mode: shouldLogout ? 'switch' : 'login_only',
     startedAt: now,
     updatedAt: now,
-    authUrl: null,
     previousEmail,
     targetEmail: cleanTarget,
     newEmail: null,
-    message:
-      mode === 'switch'
-        ? 'กำลังออกจากระบบผ่านคำสั่งทางการ agy logout...'
-        : 'กำลังเปิดหน้าล็อกอิน Google ผ่านคำสั่งทางการ agy login...',
+    sameAccountWarning: false,
+    message: shouldLogout
+      ? 'กำลังออกจากระบบผ่านคำสั่งทางการ agy logout...'
+      : 'พร้อมเข้าสู่ระบบผ่านหน้า Sign in ของ Antigravity App แล้ว',
   };
+  bumpRefreshEpoch();
+  await persistSwitchState();
 
-  if (mode === 'switch') {
+  if (shouldLogout) {
     const logoutRes = await runAgy(['logout'], 15000);
     if (!logoutRes.ok) {
-      switchJob = {
-        ...switchJob,
-        status: 'failed',
-        updatedAt: new Date().toISOString(),
-        message: `คำสั่ง agy logout ไม่สำเร็จ: ${(logoutRes.stderr || logoutRes.stdout).trim()}`,
-      };
-      return await buildDashboardPayload({ refresh: false });
-    }
-  }
-
-  switchJob = {
-    ...switchJob,
-    status: 'waiting_browser',
-    updatedAt: new Date().toISOString(),
-    message:
-      'เปิดหน้าล็อกอิน Google ทางการในเบราว์เซอร์แล้ว กรุณาเลือกบัญชีและยืนยันสิทธิ์ให้เสร็จสิ้น...',
-  };
-
-  let outputBuffer = '';
-  const child = spawn(AGY_BIN, ['login'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  activeSwitchProcess = child;
-
-  const inspectChunk = (chunk) => {
-    const text = String(chunk || '');
-    outputBuffer = (outputBuffer + text).slice(-4000);
-    if (!switchJob.authUrl) {
-      const url = extractFirstUrl(outputBuffer);
-      if (url) {
-        switchJob = {
-          ...switchJob,
-          authUrl: url,
-          updatedAt: new Date().toISOString(),
-        };
-      }
-    }
-  };
-
-  child.stdout?.on('data', inspectChunk);
-  child.stderr?.on('data', inspectChunk);
-
-  activeSwitchTimer = setTimeout(() => {
-    if (switchJob.id === jobId && switchJob.status === 'waiting_browser') {
-      cancelPendingSwitch('หมดเวลารอล็อกอิน (3 นาที) หากต้องการเปลี่ยนบัญชีให้กดเริ่มใหม่อีกครั้ง');
-      switchJob = {
-        ...switchJob,
-        status: 'failed',
-        updatedAt: new Date().toISOString(),
-      };
-    }
-  }, SWITCH_TIMEOUT_MS);
-
-  child.on('error', (err) => {
-    if (switchJob.id !== jobId) return;
-    clearSwitchHandles();
-    switchJob = {
-      ...switchJob,
-      status: 'failed',
-      updatedAt: new Date().toISOString(),
-      message: `ไม่สามารถรันคำสั่ง agy login ได้: ${err.message}`,
-    };
-  });
-
-  child.on('close', async (code) => {
-    if (switchJob.id !== jobId) return;
-    const wasCancelled = switchJob.status === 'cancelled';
-    clearSwitchHandles();
-    if (wasCancelled) return;
-
-    if (code === 0) {
-      switchJob = {
-        ...switchJob,
-        status: 'refreshing',
-        updatedAt: new Date().toISOString(),
-        message: 'ยืนยันตัวตนสำเร็จ! กำลังดึงข้อมูล Usage ของบัญชีใหม่...',
-      };
-      try {
-        const refreshed = await buildDashboardPayload({ refresh: true });
-        if (switchJob.id !== jobId) return;
-        switchJob = {
-          ...switchJob,
-          status: 'completed',
-          updatedAt: new Date().toISOString(),
-          newEmail: refreshed.active.email,
-          message: refreshed.active.email
-            ? `สลับบัญชีเรียบร้อยแล้ว: ${refreshed.active.email}`
-            : 'ล็อกอินเสร็จสิ้นแล้ว',
-        };
-      } catch (err) {
-        if (switchJob.id !== jobId) return;
+      const afterErr = await fetchLoginStatusOnly();
+      if (afterErr.signedIn) {
         switchJob = {
           ...switchJob,
           status: 'failed',
           updatedAt: new Date().toISOString(),
-          message: `ล็อกอินสำเร็จแต่ดึง Usage ไม่ได้: ${err.message}`,
+          message: `คำสั่ง agy logout ไม่สำเร็จ: ${redactSensitiveText((logoutRes.stderr || logoutRes.stdout).trim())}`,
         };
+        await persistSwitchState();
+        return await buildDashboardPayload({ refresh: false });
       }
-    } else {
-      const detail = outputBuffer.trim().split(/\r?\n/).slice(-3).join(' ').trim();
-      try {
-        await buildDashboardPayload({ refresh: true });
-      } catch {
-        // ignore secondary refresh error
-      }
-      if (switchJob.id !== jobId) return;
-      switchJob = {
-        ...switchJob,
-        status: 'failed',
-        updatedAt: new Date().toISOString(),
-        message: detail
-          ? `การล็อกอินไม่สำเร็จ (code ${code}): ${detail}`
-          : `การล็อกอินถูกปิดหรือยกเลิกก่อนเสร็จสิ้น (code ${code})`,
-      };
     }
-  });
+    bumpRefreshEpoch({ clearActive: true, signedOutStatus: 'Signed out' });
+  }
+
+  switchJob = {
+    ...switchJob,
+    status: 'awaiting_app_signin',
+    updatedAt: new Date().toISOString(),
+    message: cleanTarget
+      ? `ออกจากระบบแล้ว — กด Continue with Google บนหน้า Sign in ของ Antigravity เพื่อเลือก ${cleanTarget}`
+      : 'ออกจากระบบแล้ว — กด Continue with Google บนหน้า Sign in ของ Antigravity เพื่อเลือกบัญชีใหม่',
+  };
+  await persistSwitchState();
 
   return await buildDashboardPayload({ refresh: false });
 }
@@ -737,6 +851,7 @@ registerAppTool(
     },
   },
   async (args = {}) => {
+    await reconcileSwitchState();
     const payload = args?.forceRefresh
       ? await buildDashboardPayload({ refresh: true })
       : await buildDashboardPayload({ refresh: false, instant: true });
@@ -753,7 +868,12 @@ registerAppTool(
   {
     title: 'Refresh active AGY usage',
     description: 'Run official agy login --status and agy usage --json and update local snapshot.',
-    inputSchema: {},
+    inputSchema: {
+      allowCached: z
+        .boolean()
+        .optional()
+        .describe('If true, reuse a recent (<15s) result and skip polling while switching.'),
+    },
     _meta: {
       ui: {
         resourceUri: APP_URI,
@@ -761,8 +881,12 @@ registerAppTool(
       },
     },
   },
-  async () => {
-    const payload = await buildDashboardPayload({ refresh: true });
+  async (args = {}) => {
+    await reconcileSwitchState();
+    const payload = await buildDashboardPayload({
+      refresh: true,
+      allowCached: Boolean(args?.allowCached),
+    });
     return {
       content: [{ type: 'text', text: formatTextSummary(payload) }],
       structuredContent: payload,
@@ -837,7 +961,7 @@ registerAppTool(
   {
     title: 'Start official Google OAuth switch',
     description:
-      'Run official agy logout and agy login (or agy login only) to switch Google account safely without storing or swapping tokens.',
+      'Run official agy logout so Antigravity App opens its native Sign-In screen safely without storing or swapping tokens.',
     inputSchema: {
       mode: z.enum(['switch', 'login_only']).optional(),
       targetEmail: z.string().max(200).optional(),
@@ -855,7 +979,7 @@ registerAppTool(
       args?.targetEmail || null,
     );
     return {
-      content: [{ type: 'text', text: payload.switchJob.message || 'Switch initiated' }],
+      content: [{ type: 'text', text: payload.switchJob.message || 'Signed out' }],
       structuredContent: payload,
     };
   },
@@ -866,7 +990,7 @@ registerAppTool(
   'get_switch_status',
   {
     title: 'Check official switch status',
-    description: 'Poll the current official agy login flow status.',
+    description: 'Check whether the user has finished signing into the new account.',
     inputSchema: {},
     _meta: {
       ui: {
@@ -876,6 +1000,7 @@ registerAppTool(
     },
   },
   async () => {
+    await reconcileSwitchState();
     if (
       switchJob.status === 'completed' ||
       switchJob.status === 'failed' ||
@@ -891,7 +1016,7 @@ registerAppTool(
       content: [{ type: 'text', text: switchJob.message || switchJob.status }],
       structuredContent: {
         serverTime: new Date().toISOString(),
-        switchJob: { ...switchJob },
+        switchJob: getPublicSwitchJob(),
       },
     };
   },
@@ -901,8 +1026,8 @@ registerAppTool(
   server,
   'cancel_official_switch',
   {
-    title: 'Cancel pending official switch',
-    description: 'Cancel an in-progress official agy login browser flow.',
+    title: 'Dismiss pending switch notice',
+    description: 'Reset pending switch state back to idle.',
     inputSchema: {},
     _meta: {
       ui: {
@@ -912,17 +1037,28 @@ registerAppTool(
     },
   },
   async () => {
-    cancelPendingSwitch('ยกเลิกการล็อกอินแล้ว');
+    switchJob = {
+      ...switchJob,
+      status: 'cancelled',
+      updatedAt: new Date().toISOString(),
+      sameAccountWarning: false,
+      message: 'ปิดสถานะรอสลับบัญชีแล้ว',
+    };
+    await persistSwitchState();
     const payload = await buildDashboardPayload({ refresh: true });
     return {
-      content: [{ type: 'text', text: 'Cancelled pending login' }],
+      content: [{ type: 'text', text: 'Dismissed switch notice' }],
       structuredContent: payload,
     };
   },
 );
 
+await restoreSwitchStateOnStartup();
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
 
-// Non-blocking warm-up right after connecting so the first click opens with fresh data instantly.
-void runDeduplicatedRefresh().catch(() => {});
+// Non-blocking warm-up right after connecting unless nested inside `agy usage` or mid-switch.
+if (!IS_NESTED_SUBPROCESS && !isSwitchBusyStatus(switchJob.status)) {
+  void runDeduplicatedRefresh().catch(() => {});
+}

@@ -6,11 +6,13 @@ ToS-safe Antigravity MCP App plugin สำหรับดูโควตาท�
 - **Unified 2×2 Minimal Grid:** ทุกบัญชี (รวมบัญชีที่กำลังใช้งานอยู่) แสดงรูปแบบเดียวกันหมด — `Gemini 5h | Claude/GPT 5h` และ `Gemini Week | Claude/GPT Week` พร้อมวงแหวนสถานะและตัวเลขนับถอยหลังสด
 - **Instant Cache-First Open:** เปิดหน้าต่างได้ทันทีจากแคช/snapshot ล่าสุด แล้วอัปเดตข้อมูลสดในเบื้องหลัง (`Live 60s` เปิด/ปิดได้ และหยุดอัตโนมัติเมื่อไม่ได้เปิดหน้าต่างนี้ไว้)
 - **Multi-Account Reset Snapshots (ปลอด Token):** บันทึกเฉพาะ `email`, `label` (ชื่อเล่น), `% ล่าสุด`, และ `reset_time` ลง `${PLUGIN_DATA}/accounts.json` — ไม่แอบยิง API ของบัญชีอื่น และแสดง `Ready` อัตโนมัติเมื่อเลยเวลารีเซ็ต
-- **Official Google OAuth Switch:** กดปุ่ม **`Switch ↗`** ของบัญชีเป้าหมาย (หรือ **`+ Switch`** มุมขวาบน) เพื่อรันคำสั่งทางการ `agy logout` → `agy login` เปิดหน้า Google Sign-In ในเบราว์เซอร์ตามปกติ
+- **Official Google OAuth Switch:**
+  - **แบบเปิด Chrome ทันที (แนะนำ):** ดับเบิลคลิกไฟล์ [`switch-agy.cmd`](./switch-agy.cmd) ในโฟลเดอร์ปลั๊กอิน (รัน `agy logout` + `agy login` นอก MCP Server จึงไม่โดน Antigravity ปิดพอร์ต `localhost/auth/callback` กลางคัน) แล้วเลือกบัญชีใน Chrome ได้ทันที
+  - **จากในแดชบอร์ด:** กดปุ่ม **`Sign out`** มุมขวาบนเพื่อรันเฉพาะ `agy logout` จากนั้นคลิกเมนูอื่นใน Antigravity เพื่อให้เด้งหน้า Sign-In ของตัวแอปเอง (หรือสลับจาก **Settings > Account > Sign Out** โดยตรง)
 
 ## ความปลอดภัยตาม Google Antigravity Terms of Service
 - **ไม่เก็บ / ไม่ดึง / ไม่สลับ** OAuth tokens, cookies, หรือ OS keyring / Windows Credential Manager
-- **ไม่เรียกใช้** private/undocumented endpoints — เรียกเฉพาะ `agy` CLI ทางการ (`agy login --status`, `agy usage --json`, `agy logout`, `agy login`)
+- **ไม่เรียกใช้** private/undocumented endpoints — เรียกเฉพาะ `agy` CLI ทางการ (`agy login --status`, `agy usage --json`, `agy logout`)
 - **ไม่มี auto-click / bot** บนหน้าล็อกอิน Google ผู้ใช้เป็นคนเลือกบัญชีและยืนยันสิทธิ์เองในเบราว์เซอร์
 - **ไม่มี external network requests** จากหน้า UI (`dist/dashboard.html` เป็นไฟล์เดียว self-contained ผ่าน CSP default-deny)
 
@@ -46,6 +48,7 @@ npm run build:ui
 ```text
 ├── plugin.json                        # Antigravity plugin manifest
 ├── mcp_config.json                    # MCP server config (stdio via node)
+├── switch-agy.cmd                     # Standalone Windows switcher (opens Chrome immediately)
 ├── assets/logo.svg                    # Plugin logo
 ├── skills/agy-account-usage/SKILL.md  # Skill trigger for chat
 ├── src/server.mjs                     # MCP server wrapping official agy CLI
